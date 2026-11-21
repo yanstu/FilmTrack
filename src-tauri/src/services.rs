@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, Emitter};
 use crate::models::{StorageInfo, FileInfo};
 use crate::utils::{get_size, format_size, generate_cache_filename};
@@ -8,10 +8,16 @@ use chrono::Utc;
 use crate::config::ConfigManager;
 use std::io::Write;
 use futures_util::StreamExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 // 全局下载取消标志
 static DOWNLOAD_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// 单张图片的体积上限。海报、剧照通常在几 MB 以内，超过这个数多半是地址指错了，或对方在持续灌数据。
+const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+/// 临时文件序号：同一张图被并发请求时各写各的临时文件，互不踩踏。
+static IMAGE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 缓存服务
 pub struct CacheService;
@@ -51,6 +57,28 @@ impl CacheService {
             .map_err(|e| format!("初始化图片下载失败: {}", e))
     }
 
+    /// 已收到（或对方声明）的字节数超过上限时报错
+    fn ensure_image_size(bytes: u64) -> Result<(), String> {
+        if bytes > MAX_IMAGE_BYTES {
+            return Err(format!("图片超过 {} 上限，已停止下载", format_size(MAX_IMAGE_BYTES)));
+        }
+        Ok(())
+    }
+
+    /// 先写临时文件再改名：写到一半退出时，不会留下半截文件被当成已缓存的图片
+    fn write_image_atomically(cache_path: &Path, data: &[u8]) -> Result<(), String> {
+        let seq = IMAGE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_path = cache_path.with_extension(format!("{}-{}.part", std::process::id(), seq));
+
+        fs::write(&temp_path, data)
+            .map_err(|e| format!("保存图片失败: {}", e))?;
+
+        fs::rename(&temp_path, cache_path).map_err(|e| {
+            let _ = fs::remove_file(&temp_path);
+            format!("保存图片失败: {}", e)
+        })
+    }
+
     /// 缓存图片
     pub async fn cache_image(app: &AppHandle, image_url: &str) -> Result<String, String> {
         let cache_path = Self::get_cache_path(app, image_url)?;
@@ -70,12 +98,27 @@ impl CacheService {
             return Err(format!("下载图片失败: HTTP {}", response.status()));
         }
         
-        let bytes = response.bytes().await
-            .map_err(|e| format!("读取图片数据失败: {}", e))?;
+        // 对方声明了长度就先拦一道，不必开始收
+        if let Some(length) = response.content_length() {
+            Self::ensure_image_size(length)?;
+        }
+
+        // 边收边数：对方不报长度、或报小了，也拦得住
+        let mut data: Vec<u8> = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| format!("读取图片数据失败: {}", e))?;
+            Self::ensure_image_size((data.len() + chunk.len()) as u64)?;
+            data.extend_from_slice(&chunk);
+        }
+
+        // 空内容不落盘，否则一个 0 字节的文件会一直被当成已缓存
+        if data.is_empty() {
+            return Err("下载图片失败: 内容为空".to_string());
+        }
         
         // 保存到缓存
-        fs::write(&cache_path, bytes)
-            .map_err(|e| format!("保存图片失败: {}", e))?;
+        Self::write_image_atomically(&cache_path, &data)?;
         
         let path_str = cache_path.to_string_lossy().to_string();
         Ok(path_str)
@@ -597,6 +640,36 @@ mod tests {
     fn create_image_client_builds_with_timeout() {
         // 守护 F1：图片下载客户端应能带超时构建成功，避免回退到无超时的 reqwest::get
         assert!(CacheService::create_image_client().is_ok());
+    }
+
+    #[test]
+    fn image_size_limit_rejects_oversized_downloads() {
+        // 守护 F3：超过上限的图片不再继续下载，避免异常响应无限写盘
+        assert!(CacheService::ensure_image_size(0).is_ok());
+        assert!(CacheService::ensure_image_size(MAX_IMAGE_BYTES).is_ok());
+        let error = CacheService::ensure_image_size(MAX_IMAGE_BYTES + 1).unwrap_err();
+        assert!(error.contains("20.0 MB"), "报错里应写明上限: {}", error);
+    }
+
+    #[test]
+    fn image_is_written_atomically_without_leftovers() {
+        let dir = std::env::temp_dir().join(format!("filmtrack_image_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let target = dir.join("poster.jpg");
+
+        CacheService::write_image_atomically(&target, b"first").expect("首次写入");
+        CacheService::write_image_atomically(&target, b"second").expect("覆盖写入");
+
+        assert_eq!(fs::read(&target).expect("读取结果"), b"second");
+        // 目录里只剩成品，没有残留的临时文件
+        let names: Vec<String> = fs::read_dir(&dir)
+            .expect("列目录")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["poster.jpg".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
